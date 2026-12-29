@@ -28,6 +28,11 @@ impl AirPodsDevice {
     ) -> Self {
         info!("Creating new AirPodsDevice for {}", mac_address);
         let mut aacp_manager = AACPManager::new();
+        // The first in-ear report can arrive with the notification response.
+        // Queue it while the media controller is being initialized.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        aacp_manager.set_event_channel(tx).await;
+
         aacp_manager.connect(mac_address).await;
 
         // let mut att_manager = ATTManager::new();
@@ -48,11 +53,6 @@ impl AirPodsDevice {
                 })
                 .await;
         }
-
-        // The first in-ear report can arrive with the notification response.
-        // Queue it while the media controller is being initialized.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        aacp_manager.set_event_channel(tx).await;
 
         info!("Sending handshake");
         if let Err(e) = aacp_manager.send_handshake().await {
@@ -85,6 +85,25 @@ impl AirPodsDevice {
         {
             error!("Failed to request proximity keys: {}", e);
         }
+
+        // A case-open handshake can report only the case or no ear state.
+        // Refresh once after startup without assuming the buds are worn.
+        let notifications = aacp_manager.clone();
+        tokio::spawn(async move {
+            use crate::bluetooth::aacp::EarDetectionStatus::{Disconnected, InCase};
+            sleep(Duration::from_secs(3)).await;
+            let state = notifications.state.lock().await;
+            if state.sender.is_none()
+                || !state.ear_detection_status.iter().all(|s| matches!(s, InCase | Disconnected))
+            {
+                return;
+            }
+            drop(state);
+            debug!("Requesting notifications again after incomplete ear detection");
+            if let Err(e) = notifications.send_notification_request().await {
+                debug!("Could not refresh ear detection: {e}");
+            }
+        });
 
         let app_settings_path = get_app_settings_path();
         let settings = std::fs::read_to_string(&app_settings_path)

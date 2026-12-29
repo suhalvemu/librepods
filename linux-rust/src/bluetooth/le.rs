@@ -12,7 +12,6 @@ use hex;
 use log::{debug, info};
 use serde_json;
 use std::collections::{HashMap, HashSet};
-use std::str::FromStr;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -185,71 +184,23 @@ pub async fn start_le_monitor(tray_handle: Option<ksni::Handle<MyTray>>) -> blue
                                                 matched_airpods_mac.as_ref().unwrap(),
                                                 auto_connect
                                             );
-                                            if auto_connect {
-                                                let real_address =
-                                                    Address::from_str(&addr_str).unwrap();
-                                                let mut cm = connecting_macs_clone.lock().await;
-                                                if cm.contains(&real_address) {
-                                                    info!(
-                                                        "Already connecting to {}, skipping duplicate attempt.",
-                                                        matched_airpods_mac.as_ref().unwrap()
-                                                    );
-                                                    return;
-                                                }
-                                                cm.insert(real_address);
-                                                // let adapter_clone = adapter_monitor_clone.clone();
-                                                // let real_device = adapter_clone.device(real_address).unwrap();
-                                                info!(
-                                                    "AirPods are disconnected, attempting to connect to {}",
-                                                    matched_airpods_mac.as_ref().unwrap()
-                                                );
-                                                // if let Err(e) = real_device.connect().await {
-                                                //     info!("Failed to connect to AirPods {}: {}", matched_airpods_mac.as_ref().unwrap(), e);
-                                                // } else {
-                                                //     info!("Successfully connected to AirPods {}", matched_airpods_mac.as_ref().unwrap());
-                                                // }
-                                                // call bluetoothctl connect <mac> for now, I don't know why bluer connect isn't working
-                                                let output =
-                                                    tokio::process::Command::new("bluetoothctl")
-                                                        .arg("connect")
-                                                        .arg(matched_airpods_mac.as_ref().unwrap())
-                                                        .output()
-                                                        .await;
-                                                match output {
-                                                    Ok(output) => {
-                                                        if output.status.success() {
-                                                            info!(
-                                                                "Successfully connected to AirPods {}",
-                                                                matched_airpods_mac
-                                                                    .as_ref()
-                                                                    .unwrap()
-                                                            );
-                                                            cm.remove(&real_address);
-                                                        } else {
-                                                            let stderr = String::from_utf8_lossy(
-                                                                &output.stderr,
-                                                            );
-                                                            info!(
-                                                                "Failed to connect to AirPods {}: {}",
-                                                                matched_airpods_mac
-                                                                    .as_ref()
-                                                                    .unwrap(),
-                                                                stderr
-                                                            );
-                                                        }
+                                            if auto_connect
+                                                && let Some(mac) = matched_airpods_mac.as_deref()
+                                                && let Ok(addr) = mac.parse::<Address>()
+                                                && let Ok(paired) = adapter_monitor_clone.device(addr)
+                                                && connecting_macs_clone.lock().await.insert(addr)
+                                            {
+                                                let pending = connecting_macs_clone.clone();
+                                                let status = apple_data[5];
+                                                tokio::spawn(async move {
+                                                    let result = super::reconnect::connect(&paired, status).await;
+                                                    pending.lock().await.remove(&addr);
+                                                    match result {
+                                                        Ok(Some(exit)) if !exit.success() => log::warn!("AirPods reconnect failed: {exit}"),
+                                                        Err(err) => log::warn!("AirPods reconnect failed: {err}"),
+                                                        _ => {}
                                                     }
-                                                    Err(e) => {
-                                                        info!(
-                                                            "Failed to execute bluetoothctl to connect to AirPods {}: {}",
-                                                            matched_airpods_mac.as_ref().unwrap(),
-                                                            e
-                                                        );
-                                                    }
-                                                }
-                                                info!(
-                                                    "Auto-connect is disabled for {}, not attempting to connect.",
-                                                    matched_airpods_mac.as_ref().unwrap()
-                                                );
+                                                });
                                             }
                                         }
 
