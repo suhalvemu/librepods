@@ -333,6 +333,20 @@ pub struct AACPManagerState {
 }
 
 impl AACPManagerState {
+    // Information can arrive before any other packet creates the saved device.
+    fn register_airpods(&mut self, addr: Address, name: String) {
+        self.airpods_mac = Some(addr);
+        let mac = addr.to_string();
+        let device = self.devices.entry(mac.clone()).or_insert_with(|| DeviceData {
+            name: mac.clone(),
+            type_: DeviceType::AirPods,
+            information: None,
+        });
+        if device.name.is_empty() || device.name == mac {
+            device.name = name;
+        }
+    }
+
     fn new() -> Self {
         let devices: HashMap<String, DeviceData> = std::fs::read_to_string(get_devices_path())
             .ok()
@@ -371,14 +385,11 @@ impl AACPManager {
         }
     }
 
-    pub async fn connect(&mut self, addr: Address) {
+    pub async fn connect(&mut self, addr: Address, name: String) {
         info!("AACPManager connecting to {} on PSM {:#06X}...", addr, PSM);
         let target_sa = SocketAddr::new(addr, AddressType::BrEdr, PSM);
 
-        {
-            let mut state = self.state.lock().await;
-            state.airpods_mac = Some(addr);
-        }
+        self.state.lock().await.register_airpods(addr, name);
 
         let socket = match Socket::new_seq_packet() {
             Ok(s) => s,
@@ -1253,4 +1264,29 @@ async fn send_thread(mut rx: mpsc::Receiver<Vec<u8>>, sp: Arc<SeqPacket>) {
         }
     }
     info!("Send thread finished.");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn register_airpods_seeds_the_first_information_packet_and_preserves_saved_names() {
+        let addr: Address = "02:00:00:00:00:01".parse().unwrap();
+        let mac = addr.to_string();
+        let mut state = AACPManagerState::new();
+        state.devices.clear();
+
+        state.register_airpods(addr, "First pair".into());
+        assert_eq!(state.airpods_mac, Some(addr));
+        assert_eq!(state.devices[&mac].type_, DeviceType::AirPods);
+        assert_eq!(state.devices[&mac].name, "First pair");
+
+        state.register_airpods(addr, "Other alias".into());
+        assert_eq!(state.devices[&mac].name, "First pair");
+
+        state.devices.get_mut(&mac).unwrap().name = mac.clone();
+        state.register_airpods(addr, "Recovered name".into());
+        assert_eq!(state.devices[&mac].name, "Recovered name");
+    }
 }
