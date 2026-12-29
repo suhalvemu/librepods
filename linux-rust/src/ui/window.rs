@@ -292,58 +292,25 @@ impl App {
                             "Device connected: {}. Adding to connected devices list",
                             mac
                         );
-                        let mut already_connected = false;
-                        for device in &self.bluetooth_state.connected_devices {
-                            if device == &mac {
-                                already_connected = true;
-                                break;
-                            }
-                        }
-                        if !already_connected {
+                        // The manager is registered before DeviceConnected. The first
+                        // devices.json write may still be pending when the UI gets here.
+                        let managers = self.device_managers.blocking_read();
+                        let Some(manager) = managers.get(&mac) else {
+                            error!("No manager for connected device {}", mac);
+                            return wait_task;
+                        };
+                        if !self.bluetooth_state.connected_devices.contains(&mac) {
                             self.bluetooth_state.connected_devices.push(mac.clone());
                         }
 
-                        // self.device_states.insert(mac.clone(), DeviceState::AirPods(AirPodsState {
-                        //     conversation_awareness_enabled: false,
-                        // }));
-
-                        let type_ = {
-                            let devices_json = std::fs::read_to_string(get_devices_path())
-                                .unwrap_or_else(|e| {
-                                    error!("Failed to read devices file: {}", e);
-                                    "{}".to_string()
-                                });
-                            let devices_list: HashMap<String, DeviceData> =
-                                serde_json::from_str(&devices_json).unwrap_or_else(|e| {
-                                    error!("Deserialization failed: {}", e);
-                                    HashMap::new()
-                                });
-                            devices_list.get(&mac).map(|d| d.type_.clone())
-                        };
-                        match type_ {
-                            Some(DeviceType::AirPods) => {
-                                let device_managers = self.device_managers.blocking_read();
-                                let device_manager = device_managers.get(&mac).unwrap();
-                                let aacp_manager = device_manager.get_aacp().unwrap();
-                                let aacp_manager_state = aacp_manager.state.clone();
-                                let state = aacp_manager_state.blocking_lock();
-                                debug!("AACP manager found for AirPods device {}", mac);
-                                let device_name = {
-                                    let devices_json = std::fs::read_to_string(get_devices_path())
-                                        .unwrap_or_else(|e| {
-                                            error!("Failed to read devices file: {}", e);
-                                            "{}".to_string()
-                                        });
-                                    let devices_list: HashMap<String, DeviceData> =
-                                        serde_json::from_str(&devices_json).unwrap_or_else(|e| {
-                                            error!("Deserialization failed: {}", e);
-                                            HashMap::new()
-                                        });
-                                    devices_list
-                                        .get(&mac)
-                                        .map(|d| d.name.clone())
-                                        .unwrap_or_else(|| "Unknown Device".to_string())
-                                };
+                        match manager.get_aacp() {
+                            Some(aacp) => {
+                                let state = aacp.state.blocking_lock();
+                                let device_name = state
+                                    .devices
+                                    .get(&mac)
+                                    .map(|device| device.name.clone())
+                                    .unwrap_or_else(|| mac.clone());
                                 self.device_states.insert(mac.clone(), DeviceState::AirPods(AirPodsState {
                                     device_name,
                                     battery: state.battery_info.clone(),
@@ -384,7 +351,7 @@ impl App {
                                     }),
                                 }));
                             }
-                            Some(DeviceType::Nothing) => {
+                            None if manager.get_att().is_some() => {
                                 self.device_states.insert(
                                     mac.clone(),
                                     DeviceState::Nothing(NothingState {
@@ -400,7 +367,7 @@ impl App {
                                     }),
                                 );
                             }
-                            _ => {}
+                            None => error!("No control manager for {}", mac),
                         }
 
                         Task::batch(vec![wait_task])
@@ -594,22 +561,7 @@ impl App {
             Message::StateChanged(mac, state) => {
                 self.device_states.insert(mac.clone(), state);
                 // if airpods, update the noise control state combo box based on allow off mode
-                let type_ = {
-                    let devices_json =
-                        std::fs::read_to_string(get_devices_path()).unwrap_or_else(|e| {
-                            error!("Failed to read devices file: {}", e);
-                            "{}".to_string()
-                        });
-                    let devices_list: HashMap<String, DeviceData> =
-                        serde_json::from_str(&devices_json).unwrap_or_else(|e| {
-                            error!("Deserialization failed: {}", e);
-                            HashMap::new()
-                        });
-                    devices_list.get(&mac).map(|d| d.type_.clone())
-                };
-                if let Some(DeviceType::AirPods) = type_
-                    && let Some(DeviceState::AirPods(state)) = self.device_states.get_mut(&mac)
-                {
+                if let Some(DeviceState::AirPods(state)) = self.device_states.get_mut(&mac) {
                     state.noise_control_state = combo_box::State::new({
                         let mut modes = vec![
                             AirPodsNoiseControlMode::Transparency,
@@ -659,16 +611,33 @@ impl App {
         }
     }
 
-    fn view(&self, _id: window::Id) -> Element<'_, Message> {
-        let devices_json = std::fs::read_to_string(get_devices_path()).unwrap_or_else(|e| {
-            error!("Failed to read devices file: {}", e);
-            "{}".to_string()
-        });
-        let devices_list: HashMap<String, DeviceData> = serde_json::from_str(&devices_json)
-            .unwrap_or_else(|e| {
+    fn devices_for_view(&self) -> HashMap<String, DeviceData> {
+        let mut devices: HashMap<String, DeviceData> = match std::fs::read_to_string(get_devices_path()) {
+            Ok(json) => serde_json::from_str(&json).unwrap_or_else(|e| {
                 error!("Deserialization failed: {}", e);
                 HashMap::new()
-            });
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => {
+                error!("Failed to read devices file: {}", e);
+                HashMap::new()
+            }
+        };
+        // Include live AirPods in the sidebar and panel even before metadata is saved.
+        for (mac, state) in &self.device_states {
+            if let DeviceState::AirPods(airpods) = state {
+                devices.entry(mac.clone()).or_insert_with(|| DeviceData {
+                    name: airpods.device_name.clone(),
+                    type_: DeviceType::AirPods,
+                    information: None,
+                });
+            }
+        }
+        devices
+    }
+
+    fn view(&self, _id: window::Id) -> Element<'_, Message> {
+        let devices_list = self.devices_for_view();
         let pane_grid = pane_grid::PaneGrid::new(&self.panes, |_pane_id, pane, _is_maximized| {
             match pane {
                 Pane::Sidebar => {
@@ -866,28 +835,16 @@ impl App {
                                 debug!("Rendering device view for {}: type={:?}, state={:?}", id, device_type, device_state);
                                 match device_type {
                                     Some(DeviceType::AirPods) => {
-
-                                        device_state.as_ref().and_then(|state| {
-                                            match state {
-                                                DeviceState::AirPods(state) => {
-                                                    device_managers.get(id).and_then(|managers| {
-                                                        managers.get_aacp().map(|aacp_manager| airpods_view(
-                                                                    id,
-                                                                    &devices_list,
-                                                                    state,
-                                                                    aacp_manager.clone()
-                                                                ))
-                                                    })
-                                                }
-                                                _ => None,
-                                            }
-                                        }).unwrap_or_else(|| {
-                                            container(
-                                                text("Required managers or state not available for this AirPods device").size(16)
-                                            )
+                                        let manager = device_managers.get(id).and_then(DeviceManagers::get_aacp);
+                                        if let (Some(DeviceState::AirPods(state)), Some(manager)) = (device_state, manager)
+                                            && manager.state.blocking_lock().sender.as_ref().is_some_and(|tx| !tx.is_closed())
+                                        {
+                                            airpods_view(id, &devices_list, state, manager)
+                                        } else {
+                                            container(text("AirPods controls unavailable. Reconnect your AirPods.").size(16))
                                                 .center_x(Length::Fill)
                                                 .center_y(Length::Fill)
-                                        })
+                                        }
                                     }
                                     Some(DeviceType::Nothing) => {
                                         if let Some(DeviceState::Nothing(state)) = device_state {
@@ -1338,3 +1295,63 @@ async fn wait_for_message(ui_rx: Arc<Mutex<UnboundedReceiver<BluetoothUIMessage>
 //
 //     devices
 // }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bluetooth::aacp::{AACPManager, BatteryInfo};
+
+    #[test]
+    fn first_connection_initializes_airpods_before_device_info_arrives() {
+        let mac = "02:00:00:00:00:01".to_string();
+        let manager = AACPManager::new();
+        let battery = BatteryInfo {
+            component: BatteryComponent::Left,
+            level: 71,
+            status: BatteryStatus::NotCharging,
+        };
+        {
+            let mut state = manager.state.blocking_lock();
+            state.devices.clear();
+            state.battery_info.push(battery.clone());
+        }
+        let managers = HashMap::from([(mac.clone(), DeviceManagers::with_aacp(manager))]);
+        let (_, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut app, _) = App::new(
+            Arc::new(Mutex::new(rx)),
+            true,
+            Arc::new(RwLock::new(managers)),
+        );
+
+        let _ = app.update(Message::BluetoothMessage(BluetoothUIMessage::DeviceConnected(
+            mac.clone(),
+        )));
+        let Some(DeviceState::AirPods(state)) = app.device_states.get(&mac) else {
+            panic!("missing AirPods panel state on first connection");
+        };
+        assert_eq!(state.battery, [battery]);
+        assert_eq!(app.devices_for_view()[&mac].type_, DeviceType::AirPods);
+
+        let _ = app.update(Message::BluetoothMessage(
+            BluetoothUIMessage::DeviceDisconnected(mac.clone()),
+        ));
+        assert!(!app.device_states.contains_key(&mac));
+    }
+
+    #[test]
+    fn att_only_connection_keeps_nothing_controls() {
+        let mac = "02:00:00:00:00:02".to_string();
+        let manager = crate::bluetooth::att::ATTManager::new();
+        let managers = HashMap::from([(mac.clone(), DeviceManagers::with_att(manager))]);
+        let (_, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (mut app, _) = App::new(
+            Arc::new(Mutex::new(rx)),
+            true,
+            Arc::new(RwLock::new(managers)),
+        );
+        let _ = app.update(Message::BluetoothMessage(BluetoothUIMessage::DeviceConnected(
+            mac.clone(),
+        )));
+        assert!(matches!(app.device_states.get(&mac), Some(DeviceState::Nothing(_))));
+    }
+}
