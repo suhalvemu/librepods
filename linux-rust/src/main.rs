@@ -239,6 +239,7 @@ async fn async_main(
 
     let conn = Connection::new_system()?;
     let rule = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged");
+    let mut pending = HashMap::<Address, tokio::task::JoinHandle<()>>::new();
     conn.add_match(rule, move |_: (), conn, msg| {
         let Some(path) = msg.path() else {
             return true;
@@ -262,22 +263,21 @@ async fn async_main(
             return true;
         };
         let proxy = conn.with_proxy("org.bluez", path, std::time::Duration::from_millis(5000));
-        let Ok(uuids) = proxy.get::<Vec<String>>("org.bluez.Device1", "UUIDs") else {
-            return true;
-        };
-        let target_uuid = "74ec2172-0bad-4d01-8f77-997b2be0722a";
-
         let Ok(addr_str) = proxy.get::<String>("org.bluez.Device1", "Address") else {
             return true;
         };
         let Ok(addr) = addr_str.parse::<Address>() else {
             return true;
         };
-        if is_connected==0 {
+        pending.retain(|_, task| !task.is_finished());
+        if is_connected == 0 {
+            if let Some(task) = pending.remove(&addr) {
+                task.abort();
+            }
             if let Err(e) = ui_tx.send(BluetoothUIMessage::DeviceDisconnected(addr_str.clone())) {
                 warn!("Failed to send DeviceConnected UI message: {:?}", e);
             }
-            return true
+            return true;
         }
         if managed_devices_mac.contains(&addr_str) {
             info!("Managed device connected: {}, initializing", addr_str);
@@ -302,17 +302,21 @@ async fn async_main(
             return true;
         }
 
-        if !uuids.iter().any(|u| u.to_lowercase() == target_uuid) {
+        if pending.contains_key(&addr) {
             return true;
         }
-        let name = proxy
-            .get::<String>("org.bluez.Device1", "Name")
-            .unwrap_or_else(|_| "Unknown".to_string());
-        info!("AirPods connected: {}, initializing", name);
+        let Ok(device) = adapter.device(addr) else {
+            return true;
+        };
         let handle_clone = tray_handle.clone();
         let ui_tx_clone = ui_tx.clone();
         let device_managers = device_managers.clone();
-        tokio::spawn(async move {
+        let task = tokio::spawn(async move {
+            if !bluetooth::reconnect::ready(&device).await {
+                return;
+            }
+            let name = device.name().await.ok().flatten().unwrap_or_else(|| "Unknown".into());
+            info!("AirPods services ready for {name}, initializing");
             let airpods_device = AirPodsDevice::new(addr, handle_clone, ui_tx_clone.clone()).await;
             let mut managers = device_managers.write().await;
             // let dev_managers = DeviceManagers::with_both(airpods_device.aacp_manager.clone(), airpods_device.att_manager.clone());
@@ -326,6 +330,7 @@ async fn async_main(
                 warn!("Failed to send DeviceConnected UI message: {:?}", e);
             }
         });
+        pending.insert(addr, task);
         true
     })?;
 

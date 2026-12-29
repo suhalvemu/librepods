@@ -28,6 +28,11 @@ impl AirPodsDevice {
     ) -> Self {
         info!("Creating new AirPodsDevice for {}", mac_address);
         let mut aacp_manager = AACPManager::new();
+        // The first in-ear report can arrive with the notification response.
+        // Queue it while the media controller is being initialized.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        aacp_manager.set_event_channel(tx).await;
+
         aacp_manager.connect(mac_address).await;
 
         // let mut att_manager = ATTManager::new();
@@ -81,6 +86,25 @@ impl AirPodsDevice {
             error!("Failed to request proximity keys: {}", e);
         }
 
+        // A case-open handshake can report only the case or no ear state.
+        // Refresh once after startup without assuming the buds are worn.
+        let notifications = aacp_manager.clone();
+        tokio::spawn(async move {
+            use crate::bluetooth::aacp::EarDetectionStatus::{Disconnected, InCase};
+            sleep(Duration::from_secs(3)).await;
+            let state = notifications.state.lock().await;
+            if state.sender.is_none()
+                || !state.ear_detection_status.iter().all(|s| matches!(s, InCase | Disconnected))
+            {
+                return;
+            }
+            drop(state);
+            debug!("Requesting notifications again after incomplete ear detection");
+            if let Err(e) = notifications.send_notification_request().await {
+                debug!("Could not refresh ear detection: {e}");
+            }
+        });
+
         let app_settings_path = get_app_settings_path();
         let settings = std::fs::read_to_string(&app_settings_path)
             .ok()
@@ -119,14 +143,12 @@ impl AirPodsDevice {
             .to_string();
 
         let media_controller = Arc::new(Mutex::new(MediaController::new(
-            mac_address.to_string(),
+            adapter.device(mac_address).expect("Invalid AirPods device"),
             local_mac.clone(),
         )));
         let mc_clone = media_controller.clone();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (command_tx, mut command_rx) = tokio::sync::mpsc::unbounded_channel();
 
-        aacp_manager.set_event_channel(tx).await;
         if let Some(handle) = &tray_handle {
             handle
                 .update(|tray: &mut MyTray| tray.command_tx = Some(command_tx.clone()))
@@ -207,26 +229,6 @@ impl AirPodsDevice {
             }
         });
 
-        let (owns_connection_tx, mut owns_connection_rx) = tokio::sync::mpsc::unbounded_channel();
-        aacp_manager
-            .subscribe_to_control_command(
-                ControlCommandIdentifiers::OwnsConnection,
-                owns_connection_tx,
-            )
-            .await;
-        let mc_clone_owns = media_controller.clone();
-        tokio::spawn(async move {
-            while let Some(value) = owns_connection_rx.recv().await {
-                let owns = value.first().copied().unwrap_or(0) != 0;
-                if !owns {
-                    info!("Lost ownership, pausing media and disconnecting audio");
-                    let controller = mc_clone_owns.lock().await;
-                    controller.pause_all_media().await;
-                    controller.deactivate_a2dp_profile().await;
-                }
-            }
-        });
-
         let aacp_manager_clone_events = aacp_manager.clone();
         let local_mac_events = local_mac.clone();
         let ui_tx_clone = ui_tx.clone();
@@ -246,7 +248,7 @@ impl AirPodsDevice {
                             old_status, new_status
                         );
                         controller
-                            .handle_ear_detection(old_status, new_status)
+                            .handle_ear_detection(old_status, new_status, &aacp_manager_clone_events)
                             .await;
                     }
                     AACPEvent::BatteryInfo(battery_info) => {
@@ -287,6 +289,16 @@ impl AirPodsDevice {
                         debug!("Sent BatteryInfo event to UI");
                     }
                     AACPEvent::ControlCommand(status) => {
+                        // Handle ownership and ear events in the order received.
+                        if status.identifier == ControlCommandIdentifiers::OwnsConnection {
+                            let controller = mc_clone.lock().await;
+                            if status.value.first().copied().unwrap_or(0) == 0 {
+                                controller.pause_all_media().await;
+                                controller.deactivate_a2dp_profile().await;
+                            } else {
+                                controller.activate_a2dp_profile(&aacp_manager_clone_events).await;
+                            }
+                        }
                         debug!("Received ControlCommand event: {:?}", status);
                         let _ = ui_tx_clone.send(BluetoothUIMessage::AACPUIEvent(
                             mac_address.to_string(),
