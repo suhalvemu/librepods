@@ -308,7 +308,7 @@ pub enum AACPEvent {
     StemPress(StemPressType, StemPressBudType),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AirPodsLEKeys {
     pub irk: String,
     pub enc_key: String,
@@ -491,6 +491,23 @@ impl AACPManager {
                 .last()
                 .unwrap()
                 .send(status.value.clone());
+        }
+    }
+
+    async fn update_device(&self, update: impl FnOnce(&mut DeviceData)) {
+        let state = self.state.lock().await;
+        let Some(mac) = state.airpods_mac else { return };
+        let mac = mac.to_string();
+        let fallback = state.devices.get(&mac).cloned();
+        drop(state);
+        match update_record(&get_devices_path(), &mac, fallback, update).await {
+            Ok((device, changed)) => {
+                self.state.lock().await.devices.insert(mac, device);
+                if changed {
+                    super::le::DEVICES_CHANGED.notify_one();
+                }
+            }
+            Err(e) => error!("Failed to update device: {}", e),
         }
     }
 
@@ -695,6 +712,10 @@ impl AACPManager {
                         strings.push(s.to_string());
                     }
                 }
+                if strings.is_empty() {
+                    error!("Missing device information fields");
+                    return;
+                }
                 strings.remove(0);
                 let info = AirPodsInformation {
                     name: strings.first().cloned().unwrap_or_default(),
@@ -708,37 +729,15 @@ impl AACPManager {
                     left_serial_number: strings.get(8).cloned().unwrap_or_default(),
                     right_serial_number: strings.get(9).cloned().unwrap_or_default(),
                     version3: strings.get(10).cloned().unwrap_or_default(),
-                    le_keys: AirPodsLEKeys {
-                        irk: "".to_string(),
-                        enc_key: "".to_string(),
-                    },
+                    le_keys: AirPodsLEKeys::default(),
                 };
-                let mut state = self.state.lock().await;
-                if let Some(mac) = state.airpods_mac
-                    && let Some(device_data) = state.devices.get_mut(&mac.to_string())
-                {
-                    device_data.name = info.name.clone();
-                    device_data.information = Some(DeviceInformation::AirPods(info.clone()));
-                }
-                let json = serde_json::to_string(&state.devices).unwrap();
-                if let Some(parent) = get_devices_path().parent()
-                    && let Err(e) = tokio::fs::create_dir_all(&parent).await
-                {
-                    error!("Failed to create directory for devices: {}", e);
-                    return;
-                }
-                if let Err(e) = tokio::fs::write(&get_devices_path(), json).await {
-                    error!("Failed to save devices: {}", e);
-                }
-                info!("Received Information: {:?}", info);
+                self.update_device(|device| device.update_information(info))
+                    .await;
             }
 
             opcodes::PROXIMITY_KEYS_RSP => {
                 if payload.len() < 4 {
-                    error!(
-                        "Proximity Keys Response packet too short: {}",
-                        hex::encode(payload)
-                    );
+                    error!("Proximity Keys Response packet too short");
                     return;
                 }
                 let key_count = payload[2] as usize;
@@ -747,76 +746,22 @@ impl AACPManager {
                 let mut keys = Vec::new();
                 for _ in 0..key_count {
                     if offset + 3 >= payload.len() {
-                        error!(
-                            "Proximity Keys Response packet too short while parsing keys: {}",
-                            hex::encode(payload)
-                        );
+                        error!("Truncated proximity key header");
                         return;
                     }
                     let key_type = payload[offset];
                     let key_length = payload[offset + 2] as usize;
                     offset += 4;
                     if offset + key_length > payload.len() {
-                        error!(
-                            "Proximity Keys Response packet too short for key data: {}",
-                            hex::encode(payload)
-                        );
+                        error!("Truncated proximity key data");
                         return;
                     }
                     let key_data = payload[offset..offset + key_length].to_vec();
                     keys.push((key_type, key_data));
                     offset += key_length;
                 }
-                info!(
-                    "Received Proximity Keys Response: {:?}",
-                    keys.iter()
-                        .map(|(kt, kd)| (kt, hex::encode(kd)))
-                        .collect::<Vec<_>>()
-                );
-                let mut state = self.state.lock().await;
-                for (key_type, key_data) in &keys {
-                    if let Some(kt) = ProximityKeyType::from_u8(*key_type)
-                        && let Some(mac) = state.airpods_mac
-                    {
-                        let mac_str = mac.to_string();
-                        let device_data =
-                            state.devices.entry(mac_str.clone()).or_insert(DeviceData {
-                                name: mac_str.clone(),
-                                type_: DeviceType::AirPods,
-                                information: None,
-                            });
-                        match kt {
-                            ProximityKeyType::Irk => match device_data.information.as_mut() {
-                                Some(DeviceInformation::AirPods(info)) => {
-                                    info.le_keys.irk = hex::encode(key_data);
-                                }
-                                _ => {
-                                    error!("Device information is not AirPods for adding LE IRK.");
-                                }
-                            },
-                            ProximityKeyType::EncKey => match device_data.information.as_mut() {
-                                Some(DeviceInformation::AirPods(info)) => {
-                                    info.le_keys.enc_key = hex::encode(key_data);
-                                }
-                                _ => {
-                                    error!(
-                                        "Device information is not AirPods for adding LE encryption key."
-                                    );
-                                }
-                            },
-                        }
-                    }
-                }
-                let json = serde_json::to_string(&state.devices).unwrap();
-                if let Some(parent) = get_devices_path().parent()
-                    && let Err(e) = tokio::fs::create_dir_all(&parent).await
-                {
-                    error!("Failed to create directory for devices: {}", e);
-                    return;
-                }
-                if let Err(e) = tokio::fs::write(&get_devices_path(), json).await {
-                    error!("Failed to save devices: {}", e);
-                }
+                self.update_device(|device| device.update_proximity_keys(keys))
+                    .await;
             }
             opcodes::STEM_PRESS => {
                 if payload.len() < 4 {
@@ -1202,6 +1147,155 @@ impl AACPManager {
     }
 }
 
+// Each manager starts with its own snapshot. Merge into the latest file so
+// updating one pair cannot roll back another pair's proximity response.
+async fn update_record(
+    path: &std::path::Path,
+    mac: &str,
+    fallback: Option<DeviceData>,
+    update: impl FnOnce(&mut DeviceData),
+) -> std::io::Result<(DeviceData, bool)> {
+    static WRITER: Mutex<()> = Mutex::const_new(());
+    let _writer = WRITER.lock().await;
+    let mut devices: HashMap<String, DeviceData> = match tokio::fs::read(path).await {
+        Ok(bytes) => serde_json::from_slice(&bytes)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+        Err(e) => return Err(e),
+    };
+    let device = devices.entry(mac.to_owned()).or_insert_with(|| {
+        fallback.unwrap_or_else(|| DeviceData {
+            name: mac.to_owned(),
+            type_: DeviceType::AirPods,
+            information: None,
+        })
+    });
+    let previous = device.le_keys().cloned();
+    update(device);
+    let changed = device.le_keys() != previous.as_ref();
+    let device = device.clone();
+
+    // Readers such as the tray and LE monitor must only see complete JSON.
+    let parent = path.parent().unwrap();
+    tokio::fs::create_dir_all(parent).await?;
+    let temp = tempfile::NamedTempFile::new_in(parent)?;
+    tokio::fs::write(temp.path(), serde_json::to_vec(&devices)?).await?;
+    temp.persist(path)?;
+    Ok((device, changed))
+}
+
+impl DeviceData {
+    fn le_keys(&self) -> Option<&AirPodsLEKeys> {
+        match &self.information {
+            Some(DeviceInformation::AirPods(info)) => Some(&info.le_keys),
+            _ => None,
+        }
+    }
+
+    // Information and proximity responses can arrive in either order.
+    fn update_information(&mut self, mut info: AirPodsInformation) {
+        if let Some(existing) = self.le_keys() {
+            info.le_keys = existing.clone();
+        }
+        if !info.name.is_empty() {
+            self.name = info.name.clone();
+        }
+        self.information = Some(DeviceInformation::AirPods(info));
+    }
+
+    fn update_proximity_keys(&mut self, keys: Vec<(u8, Vec<u8>)>) {
+        for (kind, bytes) in keys {
+            let Some(kind) = ProximityKeyType::from_u8(kind) else {
+                continue;
+            };
+            if bytes.len() != 16 {
+                continue;
+            }
+            let DeviceInformation::AirPods(info) = self.information.get_or_insert_with(|| {
+                DeviceInformation::AirPods(AirPodsInformation {
+                    name: self.name.clone(),
+                    ..Default::default()
+                })
+            }) else {
+                continue;
+            };
+            match kind {
+                ProximityKeyType::Irk => info.le_keys.irk = hex::encode(bytes),
+                ProximityKeyType::EncKey => info.le_keys.enc_key = hex::encode(bytes),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod device_update_tests {
+    use super::*;
+
+    fn metadata(name: &str) -> AirPodsInformation {
+        AirPodsInformation {
+            name: name.into(),
+            ..Default::default()
+        }
+    }
+
+    fn set_keys(device: &mut DeviceData) {
+        device.update_proximity_keys(vec![
+            (ProximityKeyType::Irk as u8, vec![1; 16]),
+            (ProximityKeyType::EncKey as u8, vec![2; 16]),
+        ]);
+    }
+
+    #[tokio::test]
+    async fn information_refresh_preserves_saved_keys_across_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        update_record(&path, "a", None, |d| {
+            d.update_information(metadata("First"))
+        })
+        .await
+        .unwrap();
+        let (original, changed) = update_record(&path, "a", None, set_keys).await.unwrap();
+        assert!(changed);
+        update_record(&path, "b", None, set_keys).await.unwrap();
+        let (_, changed) = update_record(&path, "a", None, |d| {
+            d.update_information(metadata("Updated"))
+        })
+        .await
+        .unwrap();
+        assert!(!changed);
+        let saved: HashMap<String, DeviceData> =
+            serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+        assert_eq!(saved["a"].name, "Updated");
+        assert_eq!(saved["a"].le_keys(), original.le_keys());
+        assert_eq!(saved["b"].le_keys(), original.le_keys());
+    }
+
+    #[tokio::test]
+    async fn keys_before_information_survive_partial_and_invalid_responses() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("devices.json");
+        update_record(&path, "a", None, set_keys).await.unwrap();
+        update_record(&path, "a", None, |d| {
+            d.update_information(metadata("First"))
+        })
+        .await
+        .unwrap();
+        let (device, changed) = update_record(&path, "a", None, |d| {
+            d.update_proximity_keys(vec![
+                (ProximityKeyType::Irk as u8, vec![3; 16]),
+                (ProximityKeyType::EncKey as u8, vec![4; 15]),
+                (0xff, vec![5; 16]),
+            ])
+        })
+        .await
+        .unwrap();
+        assert!(changed);
+        assert_eq!(device.name, "First");
+        let keys = device.le_keys().unwrap();
+        assert_eq!(keys.irk, "03".repeat(16));
+        assert_eq!(keys.enc_key, "02".repeat(16));
+    }
+}
+
 async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
     let mut buf = vec![0u8; 1024];
     loop {
@@ -1212,7 +1306,7 @@ async fn recv_thread(manager: AACPManager, sp: Arc<SeqPacket>) {
             }
             Ok(n) => {
                 let data = &buf[..n];
-                debug!("Received {} bytes: {}", n, hex::encode(data));
+                debug!("Received {} bytes", n);
                 manager.receive_packet(data).await;
             }
             Err(e) => {
